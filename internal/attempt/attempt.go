@@ -191,6 +191,7 @@ func (r *run) spawn(parent context.Context, configDir string) Outcome {
 
 	cmd := exec.Command(r.cfg.Claude, "-p",
 		"--append-system-prompt-file", filepath.Join(r.cfg.Root, "agent", "execute.md"),
+		"--disallowedTools", disallowed,
 		"--add-dir", r.dir,
 		"--model", t.Model,
 		"--dangerously-skip-permissions",
@@ -238,7 +239,11 @@ func (r *run) spawn(parent context.Context, configDir string) Outcome {
 	}()
 
 	events, _ := os.OpenFile(filepath.Join(r.dir, "events.jsonl"), os.O_APPEND|os.O_WRONLY, 0o644)
-	var last []byte
+	// last is the final result event; kept is the last one carrying a structured status. A session can end
+	// several turns (a background task's notification wakes it after it already answered), and a trailing
+	// turn of plain prose must not erase the answer before it.
+	var last, kept []byte
+	results, keptAt := 0, 0
 	reader := bufio.NewReaderSize(stdout, 1<<20)
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -249,7 +254,11 @@ func (r *run) spawn(parent context.Context, configDir string) Outcome {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
 				if isResult(trimmed) {
+					results++
 					last = append([]byte(nil), trimmed...)
+					if structured(trimmed) {
+						kept, keptAt = last, results
+					}
 				}
 				r.lines(renderLines(trimmed, time.Now()))
 			}
@@ -274,14 +283,22 @@ func (r *run) spawn(parent context.Context, configDir string) Outcome {
 			rc = exit.ExitCode()
 		}
 	}
-	if last != nil {
-		_ = os.WriteFile(filepath.Join(r.dir, "result.json"), append(last, '\n'), 0o644)
+	chosen := last
+	if kept != nil {
+		chosen = kept
+		if keptAt != results {
+			chosen = withTotals(kept, last)
+			r.logf("ekky: %d results in the session; the last carried no structured result, keeping status=%s", results, statusOf(kept))
+		}
+	}
+	if chosen != nil {
+		_ = os.WriteFile(filepath.Join(r.dir, "result.json"), append(chosen, '\n'), 0o644)
 	}
 	cancelled := isFile(filepath.Join(r.dir, "cancel"))
 	_ = store.Remove(r.dir, "cancel")
 
 	var parsed *model.Result
-	if last != nil {
+	if chosen != nil {
 		parsed, _ = model.ReadResult(filepath.Join(r.dir, "result.json"))
 	}
 	final, reason := model.Failed, ""
@@ -301,8 +318,8 @@ func (r *run) spawn(parent context.Context, configDir string) Outcome {
 	}
 	if reason != "" {
 		r.logf("ekky: %s", reason)
-		if last != nil && (parsed == nil || parsed.Status == "") {
-			r.logf("ekky: claude result %s", resultSummary(last))
+		if chosen != nil && (parsed == nil || parsed.Status == "") {
+			r.logf("ekky: claude result %s", resultSummary(chosen))
 		}
 	}
 	if parsed != nil && parsed.Status != "" {
@@ -318,6 +335,10 @@ func (r *run) spawn(parent context.Context, configDir string) Outcome {
 }
 
 var errDeadline = errors.New("deadline")
+
+// disallowed are the tools a headless run has no use for: a wakeup or a cron re-prompts the session after it
+// has answered, and the turn it produces carries no structured result.
+const disallowed = "ScheduleWakeup CronCreate"
 
 // resultWord is one of the three words the agent may return.
 func resultWord(s string) bool {
@@ -361,6 +382,41 @@ func isResult(line []byte) bool {
 		Type string `json:"type"`
 	}
 	return json.Unmarshal(line, &ev) == nil && ev.Type == "result"
+}
+
+// statusOf is the structured_output status of a result event, "" when it has none.
+func statusOf(line []byte) string {
+	var ev struct {
+		Structured *struct {
+			Status string `json:"status"`
+		} `json:"structured_output"`
+	}
+	if json.Unmarshal(line, &ev) != nil || ev.Structured == nil {
+		return ""
+	}
+	return ev.Structured.Status
+}
+
+// structured reports whether a result event carries one of the three result words.
+func structured(line []byte) bool { return resultWord(statusOf(line)) }
+
+// withTotals is the kept result event with the session totals of the final one, so the card shows what the
+// whole session cost rather than what it had cost when the agent answered.
+func withTotals(kept, final []byte) []byte {
+	var k, f map[string]json.RawMessage
+	if json.Unmarshal(kept, &k) != nil || json.Unmarshal(final, &f) != nil {
+		return kept
+	}
+	for _, key := range []string{"total_cost_usd", "duration_ms", "num_turns"} {
+		if v, ok := f[key]; ok {
+			k[key] = v
+		}
+	}
+	b, err := json.Marshal(k)
+	if err != nil {
+		return kept
+	}
+	return b
 }
 
 func resultSummary(line []byte) string {

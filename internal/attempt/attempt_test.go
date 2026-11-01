@@ -392,3 +392,64 @@ func TestPreviousAttemptShape(t *testing.T) {
 		t.Error("an empty run.log appended a section")
 	}
 }
+
+// The lake-v0/02 incident: failed, then done twice, then a wakeup turn of plain prose. The last structured
+// result is the outcome; the trailing prose turn does not erase it.
+func TestTrailingProseTurnKeepsLastStructuredResult(t *testing.T) {
+	root, repo, cfg := setup(t)
+	root.Task("_/01-late", harness.TaskSpec{Repo: repo, Base: "main", Model: "sonnet", Account: "fake", Fake: []string{
+		"turn failed too early", "commit late.txt", "turn done built it", "turn done built it, again", "prose the run finished after I answered", "exit 0"}})
+	out, _ := runTask(t, root, cfg, "_/01-late")
+	if out.Status != model.Done || out.Reason != "" {
+		t.Fatalf("outcome %+v\n%s", out, root.Read("_/01-late", "run.log"))
+	}
+	res, err := model.ReadResult(filepath.Join(root.TaskDir("_/01-late"), "result.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "done" || res.Summary != "built it, again" || res.CostUSD != 0.0099 {
+		t.Errorf("result.json kept %+v; want the last structured result with the session's final cost", res)
+	}
+	if md := root.Read("_/01-late", "result.md"); !strings.Contains(md, "built it, again") {
+		t.Errorf("result.md:\n%s", md)
+	}
+	if log := root.Read("_/01-late", "run.log"); !strings.Contains(log, "ekky: 4 results in the session; the last carried no structured result, keeping status=done") || strings.Contains(log, "no parseable result") {
+		t.Errorf("run.log:\n%s", log)
+	}
+}
+
+func TestLaterStructuredResultWins(t *testing.T) {
+	root, repo, cfg := setup(t)
+	root.Task("_/01-flip", harness.TaskSpec{Repo: repo, Base: "main", Model: "sonnet", Account: "fake", Fake: []string{
+		"turn done looked fine", "prose more to say", "emit failed found a bug after all"}})
+	out, _ := runTask(t, root, cfg, "_/01-flip")
+	if out.Status != model.Failed || out.Reason != "" {
+		t.Fatalf("outcome %+v", out)
+	}
+	if md := root.Read("_/01-flip", "result.md"); !strings.Contains(md, "found a bug after all") {
+		t.Errorf("result.md:\n%s", md)
+	}
+}
+
+func TestOnlyProseIsNoParseableResult(t *testing.T) {
+	root, repo, cfg := setup(t)
+	root.Task("_/01-prose", harness.TaskSpec{Repo: repo, Base: "main", Model: "sonnet", Account: "fake", Fake: []string{"prose all good I think", "exit 0"}})
+	out, _ := runTask(t, root, cfg, "_/01-prose")
+	if out.Status != model.Failed || out.Reason != "no parseable result" {
+		t.Fatalf("outcome %+v", out)
+	}
+	if log := root.Read("_/01-prose", "run.log"); !strings.Contains(log, "ekky: claude result subtype=success is_error=false result=all good I think") {
+		t.Errorf("run.log:\n%s", log)
+	}
+}
+
+func TestHeadlessRunDisallowsWakeups(t *testing.T) {
+	root, repo, cfg := setup(t)
+	root.Task("_/01-argv", harness.TaskSpec{Repo: repo, Base: "main", Model: "sonnet", Account: "fake", Fake: []string{"argv", "emit done"}})
+	if out, _ := runTask(t, root, cfg, "_/01-argv"); out.Status != model.Done {
+		t.Fatalf("outcome %+v", out)
+	}
+	if argv := root.Read("_/01-argv", "fake-argv"); !strings.Contains(argv, "--disallowedTools\nScheduleWakeup CronCreate\n") {
+		t.Errorf("argv:\n%s", argv)
+	}
+}

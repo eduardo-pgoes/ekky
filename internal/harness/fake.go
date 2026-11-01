@@ -163,6 +163,20 @@ func (f *fake) result(status, summary string) {
 	f.emit(ev)
 }
 
+// prose is a result event that ends a turn with plain text and no structured_output, the shape of a turn a
+// background notification wakes after the agent already answered.
+func (f *fake) prose(text string) {
+	ev := clone(f.tpl.result)
+	delete(ev, "structured_output")
+	ev["result"] = text
+	ev["total_cost_usd"] = 0.0099
+	ev["duration_ms"] = time.Since(f.started).Milliseconds()
+	ev["num_turns"] = f.turns + 1
+	ev["is_error"] = false
+	ev["subtype"] = "success"
+	f.emit(ev)
+}
+
 func (f *fake) errorResult() {
 	ev := clone(f.tpl.result)
 	delete(ev, "structured_output")
@@ -213,6 +227,9 @@ func fakeSection(record string) []string {
 //	exit <code>               exit with that code and no result
 //	error                     a result event with is_error and no structured_output, exit 1
 //	emit done|failed|needs-input [summary]
+//	turn done|failed|needs-input [summary]   a structured result event that does not end the session
+//	prose <words>             a result event with no structured_output that does not end the session
+//	argv                      write the arguments, one per line, to <taskdir>/fake-argv
 //
 // Without an emit, exit or error line the fake ends with `emit done`.
 func FakeClaude(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
@@ -232,7 +249,7 @@ func FakeClaude(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 			format = args[i]
 		case "--verbose":
 			verbose = true
-		case "--append-system-prompt-file", "--max-budget-usd", "--json-schema", "--setting-sources":
+		case "--append-system-prompt-file", "--max-budget-usd", "--json-schema", "--setting-sources", "--disallowedTools":
 			i++
 		}
 	}
@@ -316,6 +333,18 @@ func FakeClaude(stdin io.Reader, stdout, stderr io.Writer, args []string) int {
 		case "error":
 			f.errorResult()
 			return 1
+		case "turn":
+			status, summary, _ := strings.Cut(rest, " ")
+			if summary == "" {
+				summary = "fake turn ended " + status
+			}
+			f.result(status, summary)
+		case "prose":
+			f.prose(rest)
+		case "argv":
+			if f.taskDir != "" {
+				_ = os.WriteFile(filepath.Join(f.taskDir, "fake-argv"), []byte(strings.Join(args, "\n")+"\n"), 0o644)
+			}
 		case "emit":
 			status, summary, _ := strings.Cut(rest, " ")
 			if summary == "" {
