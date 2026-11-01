@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -148,6 +149,9 @@ func TestReworkRoundTrip(t *testing.T) {
 	if subjects := strings.TrimSpace(harness.Git(t, repo.Dir, "log", "--format=%s", "ekky/_-01-x")); subjects != "feat: add _-01-x.txt\nchore: seed" {
 		t.Errorf("branch after rework carries %q; it should be fresh from origin/main", subjects)
 	}
+	if refs := harness.Git(t, repo.Dir, "for-each-ref", "--format=%(refname)", "refs/ekky-backup/"); !strings.HasPrefix(refs, "refs/ekky-backup/ekky/_-01-x/") {
+		t.Errorf("the first attempt's tip was not kept aside: %q", refs)
+	}
 }
 
 func chain(root *harness.Root, repo *harness.Repo, rfc string, secs string) {
@@ -203,6 +207,8 @@ func TestRetackleAcceptedUpstreamCascades(t *testing.T) {
 	for _, id := range []string{"c/01-a", "c/02-b", "c/03-c"} {
 		os.Remove(root.TaskDir(id) + "/result.json")
 	}
+	oldB := strings.TrimSpace(harness.Git(t, repo.Dir, "rev-parse", "ekky/c-02-b"))
+	root.Task("c/01-a", harness.TaskSpec{Repo: repo, Base: "main", Model: "sonnet", Account: "fake", Fake: []string{"commit a.txt louder", "emit done"}})
 	out, err := tackle(t, cfg, "c/01-a")
 	if err != nil {
 		t.Fatal(err)
@@ -216,6 +222,55 @@ func TestRetackleAcceptedUpstreamCascades(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("stderr lacks %q", want)
 		}
+	}
+	// The upstream moved, so the chain re-ran cold from its new tip; the old dependent tips are kept aside.
+	if a := harness.Git(t, repo.Dir, "show", "ekky/c-03-c:a.txt"); a != "louder\n" {
+		t.Errorf("03-c was not recut from the reworked upstream: a.txt %q", a)
+	}
+	if !strings.Contains(root.Read("c/02-b", "run.log"), "worktree cut at "+root.TaskDir("c/02-b")+"/wt from ekky/c-01-a") {
+		t.Errorf("02-b run.log:\n%s", root.Read("c/02-b", "run.log"))
+	}
+	backups := harness.Git(t, repo.Dir, "for-each-ref", "--format=%(objectname)", "refs/ekky-backup/ekky/c-02-b/")
+	if strings.TrimSpace(backups) != oldB {
+		t.Errorf("02-b backup refs %q, want its old tip %s", backups, oldB)
+	}
+}
+
+// A dependent whose branch already carries commits on top of an unchanged upstream, one of them made by
+// hand, is re-tackled: the branch is kept and the new attempt builds on it.
+func TestRetackleDependentKeepsItsCommits(t *testing.T) {
+	root, repo, cfg := setup(t, 1)
+	root.Simple("c/01-a", repo)
+	root.Task("c/02-b", harness.TaskSpec{Repo: repo, Base: "main", Model: "sonnet", Account: "fake", After: "01-a", Fake: []string{"commit b.txt", "emit done"}})
+	if out, err := tackle(t, cfg, "c"); err != nil || root.Status("c/02-b") != "done" {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	upstream := strings.TrimSpace(harness.Git(t, repo.Dir, "rev-parse", "ekky/c-01-a"))
+	hand := filepath.Join(t.TempDir(), "hand")
+	harness.Git(t, repo.Dir, "worktree", "add", "--quiet", hand, "ekky/c-02-b")
+	if err := os.WriteFile(filepath.Join(hand, "hand.txt"), []byte("by hand\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	harness.Git(t, hand, "add", "hand.txt")
+	harness.Git(t, hand, "commit", "-q", "-m", "fix: by hand")
+	harness.Git(t, repo.Dir, "worktree", "remove", hand)
+
+	root.Task("c/02-b", harness.TaskSpec{Repo: repo, Base: "main", Model: "sonnet", Account: "fake", After: "01-a", Fake: []string{"commit b2.txt", "emit done"}})
+	if out, err := tackle(t, cfg, "c/02-b"); err != nil || root.Status("c/02-b") != "done" {
+		t.Fatalf("%v\n%s\n%s", err, out, root.Read("c/02-b", "run.log"))
+	}
+	subjects := strings.TrimSpace(harness.Git(t, repo.Dir, "log", "--format=%s", "ekky/c-02-b"))
+	if subjects != "feat: add b2.txt\nfix: by hand\nfeat: add b.txt\nfeat: add c-01-a.txt\nchore: seed" {
+		t.Errorf("02-b carries %q", subjects)
+	}
+	if got := strings.TrimSpace(harness.Git(t, repo.Dir, "rev-parse", "ekky/c-01-a")); got != upstream {
+		t.Error("the upstream branch moved")
+	}
+	if log := root.Read("c/02-b", "run.log"); !strings.Contains(log, "worktree cut at "+root.TaskDir("c/02-b")+"/wt on ekky/c-02-b, kept: 2 commit(s) on top of ekky/c-01-a") {
+		t.Errorf("run.log:\n%s", log)
+	}
+	if refs := harness.Git(t, repo.Dir, "for-each-ref", "refs/ekky-backup/"); refs != "" {
+		t.Errorf("a kept branch left backups: %s", refs)
 	}
 }
 

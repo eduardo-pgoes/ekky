@@ -157,21 +157,59 @@ func (r *run) preconditions(configDir string) (cut, reason string) {
 	return ubranch, ""
 }
 
-// cut removes a stale worktree and adds a fresh one on the branch, under the process-wide mutex.
+// cut removes a stale worktree and adds a fresh one on the branch, under the process-wide mutex. The branch is
+// reset to start, except that a dependent's branch which already carries commits on top of its upstream is
+// kept as it is, and a branch whose commits start lacks keeps its old tip under refs/ekky-backup/ before the
+// reset, so a recut never silently drops a commit.
 func (r *run) cut(start string) error {
 	if err := os.RemoveAll(r.wt); err != nil {
 		return err
 	}
 	cutMu.Lock()
 	defer cutMu.Unlock()
-	if out, err := git(r.task.Repo, "worktree", "prune"); err != nil {
+	repo := r.task.Repo
+	if out, err := git(repo, "worktree", "prune"); err != nil {
 		return fmt.Errorf("worktree prune: %v: %s", err, strings.TrimSpace(out))
 	}
-	if out, err := git(r.task.Repo, "worktree", "add", "--quiet", "--no-track", "-B", r.branch, r.wt, start); err != nil {
+	add := []string{"worktree", "add", "--quiet", "--no-track", "-B", r.branch, r.wt, start}
+	how := "from " + start
+	if out, err := git(repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+r.branch); err == nil {
+		tip := strings.TrimSpace(out)
+		ahead := ""
+		if out, err := git(repo, "rev-list", "--count", start+".."+tip); err == nil {
+			ahead = strings.TrimSpace(out)
+		}
+		switch {
+		case ahead == "0":
+		case r.task.After != "" && isAncestor(repo, start, tip):
+			add = []string{"worktree", "add", "--quiet", r.wt, r.branch}
+			how = fmt.Sprintf("on %s, kept: %s commit(s) on top of %s", r.branch, ahead, start)
+		default:
+			backup := "refs/ekky-backup/" + r.branch + "/" + time.Now().Format("20060102T150405")
+			if out, err := git(repo, "update-ref", backup, tip); err != nil {
+				return fmt.Errorf("update-ref %s: %v: %s", backup, err, strings.TrimSpace(out))
+			}
+			r.logf("ekky: %s carried %s commit(s) %s lacks; old tip %s kept at %s", r.branch, ahead, start, shortSHA(tip), backup)
+		}
+	}
+	if out, err := git(repo, add...); err != nil {
 		return fmt.Errorf("worktree add: %v: %s", err, strings.TrimSpace(out))
 	}
-	r.logf("ekky: worktree cut at %s from %s", r.wt, start)
+	r.logf("ekky: worktree cut at %s %s", r.wt, how)
 	return nil
+}
+
+// isAncestor reports whether commit a is reachable from commit b.
+func isAncestor(repo, a, b string) bool {
+	_, err := git(repo, "merge-base", "--is-ancestor", a, b)
+	return err == nil
+}
+
+func shortSHA(s string) string {
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
 }
 
 func (r *run) spawn(parent context.Context, configDir string) Outcome {
