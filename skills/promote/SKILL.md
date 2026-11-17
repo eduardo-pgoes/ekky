@@ -58,7 +58,7 @@ ticketless <nn-slug>                          # task: the user said this one has
 branch <nn-slug>: <renamed branch>            # renamed and pushed
 pr <nn-slug>: <PR URL>
 doc: <Linear document URL>                    # batch
-linked <nn-slug>                              # batch: PR body carries the ticket, ticket and document carry each other
+linked <nn-slug>                              # batch: PR linked to the ticket, ticket and document carry each other
 dropped <nn-slug>: <reason>
 ```
 
@@ -76,7 +76,9 @@ These two acts are the same whether one task goes out or twelve.
 
 For a task without `after`, `<pr-base>` is its `base`. For a task with `after`, it is the upstream's renamed branch, and that name comes from the ledger's `branch <after>:` line — under a scheme it is not recomputable from anything else — checked against `git -C <repo> ls-remote --heads origin <that name>` at the moment of `gh pr create`, per task. If the remote still has it, that is the base. If it does not, the base is the task's own `base`, because the upstream's PR has merged and its branch was deleted, and the dependent now targets what the upstream merged into. Both halves are load-bearing: the ledger says what the branch is called, the remote says whether it still exists, and neither alone is enough.
 
-The body comes from `result.md`, rewritten for a colleague who was not in the room: the summary; the decisions as what was chosen and why, with the rejected branch and the fork wording stripped; deviations; verify. No mention of ekky, the agent, or the intent card. When the ticket is already known — always per task, never in a batch — its id and link go at the top of the body now; that line is also what lets Linear's GitHub integration attach the PR to the ticket, so nothing here attaches it by hand. Append the `pr` line.
+The body comes from `result.md`, rewritten for a colleague who was not in the room, and kept short: a motivation paragraph (the problem and why this change, plus any deploy-order dependency on another PR) and a few solution bullets for what a reviewer needs to know, the non-obvious choices and caveats among them. Leave out the fork wording and rejected branches, the full decision list, deviations nobody would ask about, and the verify steps. No ticket id or link line, and no How to test section: the ticket travels in the branch name, and the How to test goes on the ticket through qa-promote. No mention of ekky, the agent, or the intent card. Append the `pr` line.
+
+**Link the PR to its ticket.** Linear's GitHub integration attaches a PR whose branch name carries the ticket id, so a `<ticket>` scheme needs nothing more. When the branch name does not carry it (a `prefix:`, or a scheme without `<ticket>`), attach the PR URL to the ticket as a Linear link via the MCP. Never put the ticket in the PR body to get the link.
 
 ## Batch steps
 
@@ -90,7 +92,7 @@ In this order, all tasks through each step before the next, so a failure leaves 
 4. **Publish the RFC.** If no `doc` line: build the document from `rfc.md` with `## Tasks` replaced by a table of task title, PR link and ticket, and `## Decisions` kept as it is; the decisions are what the team is meant to argue with. Both columns are filled — tickets and PRs both exist by now — so nothing is left `pending` and nothing needs backfilling. Create it as a Linear project document via the MCP, status `In Review`, with the deadline and reviewers. Append the `doc` line.
 
    A `doc` line seeded by hand means the document already exists and this step is a no-op, but its task table is still filled in step 5, exactly as one written here would have been.
-5. **Link.** For each task without a `linked` line: `gh pr edit <url> --body-file <tmp>` with the ticket id and link added at the top of the body, which is what lets the integration attach the PR to the ticket; add the document link to the ticket; and fill that task's row of the document's task table with its PR and ticket. Append the `linked` line.
+5. **Link.** For each task without a `linked` line: link the PR to the ticket as *Link the PR to its ticket* says, without touching the PR body; add the document link to the ticket; and fill that task's row of the document's task table with its PR and ticket. Append the `linked` line.
 6. **Report.** The table: task, branch, PR, PR base, ticket. Then confirm with `git -C <repo> ls-remote --heads origin 'ekky/*'` that nothing named `ekky/` is on any remote; if something is, say so and stop, that is a bug. A dependent's PR base is always a renamed name or its `base`, never `ekky/`; the check covers it unchanged.
 
 ## One task at a time
@@ -113,7 +115,7 @@ For each task:
 
    Append `ticket <nn-slug>: <ENG-xxxx> <URL>` for a bound one. Without the Linear MCP in the session, a ticket named in `task.md` or by the user still goes out by id — the URL is `https://linear.app/<workspace>/issue/<id>`; the epic search cannot happen, so ask for an id or take ticketless.
 3. **Branch.** Resolve this task's name alone — mechanically under a `prefix:`, as one line through *Resolving a scheme* under a `scheme:` — then rename and push.
-4. **PR.** Draft the body with the ticket at the top, or none if the task is ticketless; show it, take the edits, then open it. The ticket needs nothing from this skill afterwards: the integration attaches the PR and moves the state, and a second writer only races it.
+4. **PR.** Draft the short body, with no ticket line; show it, take the edits, then open it. Link it to the ticket as *Link the PR to its ticket* says, unless the task is ticketless. The ticket's state needs nothing from this skill afterwards: the integration moves it, and a second writer only races it.
 5. **Next.** One line — task, branch, PR, PR base, ticket or `ticketless` — then go straight on to the next task; the user says stop when they want to.
 
 When nothing promotable is left, report the sitting: promoted this run, sent back (and the tasks each rework re-runs), skipped (and the state that held each back), and what remains for another sitting. Then the same `ekky/*` check against every remote the sitting pushed to.
